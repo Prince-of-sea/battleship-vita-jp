@@ -1,6 +1,71 @@
+# ── Region selection ────────────────────────────────────────────────────────
+# make -f Makefile.vita [SSB64_VERSION=jp|us] ...   (default: us = the stock build, unchanged)
+# make -f Makefile.vita-jp ...                      (wrapper: same as SSB64_VERSION=jp)
+# US and JP are separate builds (decomp is region-conditionally compiled). Everything JP-specific is
+# gated on SSB64_VERSION=jp, so a US build resolves to exactly the same flags/sources as before.
+# Object files live in-tree: one checkout holds one region's objects at a time. Switching region
+# rebuilds everything once (JP uses its own VITA_CONFIG_STAMP name); the JP package is also copied to
+# build/battleship-jp.vpk. For two regions without recompiling on every switch, use two checkouts.
+SSB64_VERSION ?= us
+ifeq ($(SSB64_VERSION),us)
 TARGET := BattleShip
-
 TITLE := SSB64VITA
+SSB64_REGION_DEFS := -DVERSION_US=1 -DREGION_US=1
+SSB64_APP_NAME_VAL := BattleShip
+SSB64_HIRES_DEFS := -DPORT_HIRES_ENABLED=1
+LIVEAREA_DIR := livearea
+SSB64_STAMP_REGION :=
+SSB64_VPK_COPY :=
+else ifeq ($(SSB64_VERSION),jp)
+TARGET := BattleShip JP
+TITLE := SSB64VITJ
+SSB64_REGION_DEFS := -DVERSION_JP=1 -DREGION_JP=1
+SSB64_APP_NAME_VAL := BattleShip-JP
+# Hi-res packs are US-only (CMakeLists.txt drops port/hires/ for JP).
+SSB64_HIRES_DEFS :=
+LIVEAREA_DIR := livearea-jp
+SSB64_STAMP_REGION := jp_
+SSB64_VPK_COPY := @cp build/battleship.vpk build/battleship-jp.vpk && echo "Built build/battleship-jp.vpk (TITLE_ID=$(TITLE))"
+else
+$(error SSB64_VERSION must be 'us' or 'jp' (got '$(SSB64_VERSION)'))
+endif
+
+# libzip >= 1.12 needs zip_secure_random() (no /dev/urandom on Vita); port/vita/VitaZipRandom.cpp
+# provides it. Default: JP only, so the US build stays exactly as stock. Set SSB64_VITA_ZIP_SHIM=1
+# to use it for US too (e.g. if a newer libzip in your toolchain fails with ZIP_ER_INTERNAL).
+SSB64_VITA_ZIP_SHIM ?= $(if $(filter jp,$(SSB64_VERSION)),1,0)
+ifeq ($(SSB64_VITA_ZIP_SHIM),1)
+SSB64_ZIP_WRAP := -Wl,--wrap=zip_secure_random
+else
+SSB64_ZIP_WRAP :=
+endif
+
+# ── Credits text assets ─────────────────────────────────────────────────────
+# decomp/src/sc/sccommon/scstaffroll.c #includes credits/*.credits.{encoded,metadata}. The checked-in
+# copies are the US output, so JP (and any later switch of region) must re-encode them from the
+# *.credits.<version>.txt sources - the same four converter calls as CMake's GenerateCreditsAssets.
+# Done at parse time rather than as a rule so the fresh mtimes are visible before make decides what
+# to rebuild (scstaffroll.o tracks them via -MMD); a per-region stamp limits it to one run per switch.
+PYTHON3 ?= python3
+CREDITS_DIR := decomp/src/credits
+CREDITS_STAMP := $(CREDITS_DIR)/.encoded-for-$(SSB64_VERSION)
+# Pristine US checkout (no region has ever been encoded here): the checked-in files already are the US
+# output, so leave them and the tree untouched. Only a switch back from JP re-encodes US.
+CREDITS_PRISTINE_US := $(and $(filter us,$(SSB64_VERSION)),$(if $(wildcard $(CREDITS_DIR)/.encoded-for-*),,1))
+ifeq ($(CREDITS_PRISTINE_US),)
+ifeq ($(wildcard $(CREDITS_STAMP)),)
+$(info [credits] encoding $(SSB64_VERSION) credits text)
+CREDITS_LOG := $(shell ( rm -f $(CREDITS_DIR)/.encoded-for-* && cd $(CREDITS_DIR) && \
+	$(PYTHON3) ../../../tools/creditsTextConverter.py staff.credits.$(SSB64_VERSION).txt && \
+	$(PYTHON3) ../../../tools/creditsTextConverter.py titles.credits.$(SSB64_VERSION).txt && \
+	$(PYTHON3) ../../../tools/creditsTextConverter.py -paragraphFont -multiline info.credits.$(SSB64_VERSION).txt && \
+	$(PYTHON3) ../../../tools/creditsTextConverter.py -paragraphFont companies.credits.$(SSB64_VERSION).txt && \
+	touch .encoded-for-$(SSB64_VERSION) ) 2>&1)
+ifeq ($(wildcard $(CREDITS_STAMP)),)
+$(error credits encoding failed for '$(SSB64_VERSION)' (needs $(PYTHON3) and the decomp submodule): $(CREDITS_LOG))
+endif
+endif
+endif
 
 TORCH_INCLUDES := torch/src torch/src/utils torch/lib torch torch/src/factories \
 	torch/lib/n64graphics torch/lib/binarytools libgfxd
@@ -88,6 +153,10 @@ GAME_SOURCES := decomp/src/credits decomp/src/ef decomp/src/gm $(DECOMP_NESTED_D
 		port port/audio port/bridge port/enhancements port/gui port/resource port/widescreen port/interpolation port/hooks port/hires port/mods port/netplay port/vita \
 	port/stubs port/css_icons debug_tools/gbi_trace debug_tools/acmd_trace
 
+ifeq ($(SSB64_VERSION),jp)
+GAME_SOURCES := $(filter-out port/hires,$(GAME_SOURCES))
+endif
+
 SOURCES := $(LUS_SOURCES) $(TORCH_SOURCES) $(GAME_SOURCES)
 
 INCLUDES := $(LUS_INCLUDES) $(TORCH_INCLUDES) $(GAME_INCLUDES)
@@ -142,7 +211,8 @@ INCLUDES := $(LUS_INCLUDES) $(TORCH_INCLUDES) $(GAME_INCLUDES)
 # hash and link status before accepting an entry.
 VITAGL_DIR := /Users/robin994/.local/opt/vitadb-deps/vitaGL-nosplash
 
-LIBS = -L$(VITAGL_DIR) -lzip -lbz2 -lzstd -lz -lyaml-cpp -llzma -lssl -lcrypto -lstdc++ -lpng \
+# SSB64_ZIP_WRAP (see top): redirects zip_secure_random() to port/vita/VitaZipRandom.cpp when enabled.
+LIBS = -L$(VITAGL_DIR)$(if $(SSB64_ZIP_WRAP), $(SSB64_ZIP_WRAP)) -lzip -lbz2 -lzstd -lz -lyaml-cpp -llzma -lssl -lcrypto -lstdc++ -lpng \
 	-Wl,--whole-archive -lpthread -Wl,--no-whole-archive \
 	-ltinyxml2 -lSDL2 -lvorbisfile -lvorbis -logg -lvitaGL -lvitashark -lSceShaccCgExt -ltaihen_stub -lmathneon -lSceAudioIn_stub \
 	-lSceIme_stub -lSceKernelDmacMgr_stub -lSceGxm_stub -lSceDisplay_stub -lSceTouch_stub -lSceHid_stub -lSceCtrl_stub -lSceNet_stub \
@@ -162,6 +232,11 @@ CPPFILES := $(foreach dir,$(SOURCES), $(wildcard $(dir)/*.cpp)) \
 # decomp/src/db and relocData are not in GAME_SOURCES above so nothing to
 # filter here yet; add filters if new source dirs pull in excluded files.
 CFILES := $(filter-out %.inc.c, $(CFILES))
+# JP build excludes the US-only startup/congratulations menu sources
+# (matches CMakeLists.txt's JP filter and the upstream decomp Makefile).
+ifeq ($(SSB64_VERSION),jp)
+CFILES := $(filter-out %/mn/mncommon/mncongra.c %/mn/mncommon/mnstartup.c, $(CFILES))
+endif
 
 # libultraship/src/fast/backends/ is globbed as one directory upstream (it
 # has no per-platform subfolders), so the Windows/Mac-only renderer backends
@@ -208,11 +283,19 @@ CFILES := $(filter-out %.inc.c, $(CFILES))
 # translation unit) but the actual backing array only had the JP release's
 # 2107 real entries, so every reloc file_id >= 2107 read past the end of
 # that array into zeroed memory and came back NULL.
+ifeq ($(SSB64_VERSION),jp)
+SSB64_RELOC_EXCLUDE := %/RelocFileTable.us.cpp
+else
+SSB64_RELOC_EXCLUDE := %/RelocFileTable.jp.cpp
+endif
 CPPFILES := $(filter-out %/gfx_direct3d11.cpp %/gfx_direct3d_common.cpp %/gfx_dxgi.cpp %/gfx_metal.cpp %/gfx_metal_shader.cpp %/Fast3dGui.cpp \
 	%/coroutine_posix.cpp %/coroutine_win32.cpp %/coroutine_test.cpp %/coroutine_android.cpp %/port_watchdog.cpp \
 	%/Updater.cpp %/DiscordRichPresence.cpp %/ShaderDownloader.cpp %/port_window_icon.cpp \
 	%/HookManager.cpp %/SymbolResolver.cpp %/mod_bridge.cpp \
-	%/renderdoc_trigger.cpp %/RelocFileTable.jp.cpp, $(CPPFILES))
+	%/renderdoc_trigger.cpp $(SSB64_RELOC_EXCLUDE), $(CPPFILES))
+ifneq ($(SSB64_VITA_ZIP_SHIM),1)
+CPPFILES := $(filter-out %/VitaZipRandom.cpp, $(CPPFILES))
+endif
 
 # No .S coroutine context-switch shim on Vita anymore - coroutine_vita.cpp
 # (globbed in via port/*.cpp above) drives the official SceFiber API instead
@@ -343,7 +426,7 @@ CFLAGS = -g -std=gnu11 -Wl,-q,--allow-multiple-definition -O3 -ffast-math -fno-s
 	-DSSB64_VITA_SLOW_FRAME_DIAG=$(SSB64_VITA_SLOW_FRAME_DIAG) \
 	-DSSB64_VITA_TRIPLE_BUFFERING=$(SSB64_VITA_TRIPLE_BUFFERING) \
 	-D__vita__ -DSSB64_VITA_BUILD=1 \
-	-DPORT_HIRES_ENABLED=1 \
+	$(SSB64_HIRES_DEFS) \
 	-DDISABLE_SCRIPTING=1 \
 	-I$(VITAGL_DIR)/source \
 	$(foreach dir,$(INCLUDES),-I$(dir)) -fno-strict-aliasing -DMA_NO_RUNTIME_LINKING \
@@ -352,8 +435,8 @@ CFLAGS = -g -std=gnu11 -Wl,-q,--allow-multiple-definition -O3 -ffast-math -fno-s
 	-I$(VITASDK)/$(PREFIX)/include/SDL2 -DENABLE_OPENGL=1 \
 	-D_LANGUAGE_C -DCIMGUI_DEFINE_ENUMS_AND_STRUCTS \
 	-DAVOID_UB=1 -DF3DEX_GBI_2=1 -DNON_MATCHING=1 -DNON_EQUIVALENT=1 -DPORT=1 -DN_MICRO=1 \
-	-D_USE_MATH_DEFINES -DVERSION_US=1 -DREGION_US=1 \
-	-DSSB64_APP_NAME=\"BattleShip\" -DSSB64_O2R_NAME=\"BattleShip.o2r\" \
+	-D_USE_MATH_DEFINES $(SSB64_REGION_DEFS) \
+	-DSSB64_APP_NAME=\"$(SSB64_APP_NAME_VAL)\" -DSSB64_O2R_NAME=\"$(SSB64_APP_NAME_VAL).o2r\" \
 	-DBATTLESHIP_CURRENT_VERSION=\"$(BATTLESHIP_CURRENT_VERSION)\" -DSSB64_ASSET_RECIPE_HASH=\"vita-manual-build\" \
 	-DCVAR_VSYNC_ENABLED=\"gVsyncEnabled\" -DCVAR_Z_FIGHTING_MODE=\"gZFightingMode\" \
 	-DCVAR_INTERNAL_RESOLUTION=\"gInternalResolution\" -DCVAR_MSAA_VALUE=\"gMSAAValue\" \
@@ -382,7 +465,7 @@ ASFLAGS  = $(CFLAGS)
 # missing target, removes the previous stamp and therefore makes every object
 # rebuild once under the new flags. Switching back also rebuilds because the
 # old stamp was removed when the newer configuration became active.
-VITA_CONFIG_STAMP := build/.vita_config_$(BATTLESHIP_CURRENT_VERSION)_$(SSB64_SOBJ_TRACE_DETAIL)_$(SSB64_VITA_RUNTIME_DIAG)_$(SSB64_VITA_DISABLE_VSYNC)_$(SSB64_FRAMESKIP_STRIDE)_$(SSB64_VITA_SCENE_DIAG)_$(SSB64_VITA_SLOW_FRAME_DIAG)_$(SSB64_VITA_TRIPLE_BUFFERING)_$(SSB64_VITA_SPDLOG_LEVEL)
+VITA_CONFIG_STAMP := build/.vita_config_$(SSB64_STAMP_REGION)$(BATTLESHIP_CURRENT_VERSION)_$(SSB64_SOBJ_TRACE_DETAIL)_$(SSB64_VITA_RUNTIME_DIAG)_$(SSB64_VITA_DISABLE_VSYNC)_$(SSB64_FRAMESKIP_STRIDE)_$(SSB64_VITA_SCENE_DIAG)_$(SSB64_VITA_SLOW_FRAME_DIAG)_$(SSB64_VITA_TRIPLE_BUFFERING)_$(SSB64_VITA_SPDLOG_LEVEL)
 
 $(VITA_CONFIG_STAMP):
 	@mkdir -p build
@@ -397,11 +480,12 @@ build/battleship.vpk: build/battleship.velf build/f3d.o2r
 	vita-make-fself -c -s $< build/eboot.bin
 	vita-mksfoex -s TITLE_ID=$(TITLE) -d ATTRIBUTE2=12 "$(TARGET)" build/param.sfo
 	vita-pack-vpk -s build/param.sfo -b build/eboot.bin build/battleship.vpk \
-		-a livearea/icon0.png=sce_sys/icon0.png \
-		-a livearea/bg.png=sce_sys/livearea/contents/bg.png \
-		-a livearea/startup.png=sce_sys/livearea/contents/startup.png \
-		-a livearea/template.xml=sce_sys/livearea/contents/template.xml \
+		-a $(LIVEAREA_DIR)/icon0.png=sce_sys/icon0.png \
+		-a $(LIVEAREA_DIR)/bg.png=sce_sys/livearea/contents/bg.png \
+		-a $(LIVEAREA_DIR)/startup.png=sce_sys/livearea/contents/startup.png \
+		-a $(LIVEAREA_DIR)/template.xml=sce_sys/livearea/contents/template.xml \
 		-a build/f3d.o2r=f3d.o2r
+	$(SSB64_VPK_COPY)
 
 # Fast3D shader archive PortLocateFile("f3d.o2r") needs at boot, before the
 # main game archive is even found — mirrors CMakeLists.txt's GenerateF3DO2R

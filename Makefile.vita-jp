@@ -1,0 +1,6 @@
+# JP build entry point: identical to `make -f Makefile.vita SSB64_VERSION=jp ...`
+# (so `make -f Makefile.vita` stays the unchanged US build). All logic lives in Makefile.vita.
+#   make -f Makefile.vita-jp prepare
+#   make -f Makefile.vita-jp
+SSB64_VERSION := jp
+include Makefile.vita

@@ -32,7 +32,8 @@
 # vitacompanion FTP loop in CLAUDE.md's PS Vita Port section).
 #
 # Usage:
-#   scripts/extract-vita-data.sh <path/to/baserom.us.z64>
+#   scripts/extract-vita-data.sh <path/to/baserom.jp.z64>          # region auto-detected
+#   scripts/extract-vita-data.sh <path/to/baserom.us.z64>          # US (SSB64_VERSION=jp|us to force)
 #
 # Environment overrides:
 #   TORCH_BUILD_DIR   host Torch CMake build dir (default: build-torch-host/,
@@ -55,12 +56,37 @@ cd "$ROOT"
 
 ROM="${1:-}"
 if [[ -z "$ROM" ]]; then
-	echo "usage: $0 <path/to/baserom.us.z64>" >&2
+	echo "usage: [SSB64_VERSION=jp|us] $0 <path/to/baserom.{jp,us}.z64>   (region auto-detected from the ROM)" >&2
 	exit 2
 fi
 [[ -f "$ROM" ]] || { echo "extract-vita-data: ROM not found: $ROM" >&2; exit 1; }
 ROM="$(cd "$(dirname "$ROM")" && pwd)/$(basename "$ROM")"
 
+# Region: jp (Japanese NALJ ROM) or us, auto-detected from the ROM SHA-1. Must match the region the VPK was
+# built for (Makefile.vita SSB64_VERSION / Makefile.vita-jp). Torch picks the right yamls from the ROM
+# hash (config.yml); this only affects post-processing. For JP, the runtime expects
+# BattleShip-JP.o2r (SSB64_O2R_NAME in Makefile.vita), and the CSS stage icons (US-ROM-only
+# derivation) are skipped unless a US ROM is supplied via SSB64_CSS_ROM=/path/to/baserom.us.z64.
+US_ROM_SHA1="${US_ROM_SHA1:-e2929e10fccc0aa84e5776227e798abc07cedabf}"
+JP_ROM_SHA1="${JP_ROM_SHA1:-4b71f0e01878696733eefa9c80d11c147ecb4984}"
+if command -v sha1sum >/dev/null 2>&1; then ROM_SHA1="$(sha1sum "$ROM" | cut -d' ' -f1)"
+elif command -v shasum >/dev/null 2>&1; then ROM_SHA1="$(shasum -a 1 "$ROM" | cut -d' ' -f1)"
+else ROM_SHA1=""; fi
+# Region defaults to whatever the ROM's SHA-1 says (JP ROM -> jp, anything else -> us, i.e. the
+# original behaviour); SSB64_VERSION=... still overrides. .n64/.v64 dumps don't match the hash, so
+# they fall back to us unless SSB64_VERSION=jp is given.
+if [[ -z "${SSB64_VERSION:-}" ]]; then
+	if [[ "$ROM_SHA1" == "$JP_ROM_SHA1" ]]; then SSB64_VERSION=jp; else SSB64_VERSION=us; fi
+fi
+case "$SSB64_VERSION" in us|jp) ;; *) echo "extract-vita-data: SSB64_VERSION must be us or jp" >&2; exit 2;; esac
+# Catch the easy mistake of feeding the other region's ROM (only .z64 byte order is hash-checked;
+# .n64/.v64 are byte-swapped by Torch and skip this check).
+if [[ "$SSB64_VERSION" == "jp" && "$ROM_SHA1" == "$US_ROM_SHA1" ]]; then
+	echo "extract-vita-data: SSB64_VERSION=jp but this is the US ROM. Use the JP ROM, or drop SSB64_VERSION=jp." >&2; exit 1
+elif [[ "$SSB64_VERSION" == "us" && "$ROM_SHA1" == "$JP_ROM_SHA1" ]]; then
+	echo "extract-vita-data: SSB64_VERSION=us but this is the JP ROM. Drop SSB64_VERSION=us." >&2; exit 1
+fi
+echo "extract-vita-data: region = $SSB64_VERSION"
 TORCH_BUILD_DIR="${TORCH_BUILD_DIR:-$ROOT/build-torch-host}"
 PYTHON3="${PYTHON3:-python3}"
 JOBS="${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
@@ -105,10 +131,24 @@ step "Extracting BattleShip.o2r from $(basename "$ROM")"
 mkdir -p "$UX0_ROOT"
 "$TORCH_EXE" o2r "$ROM" -s "$ROOT" -d "$UX0_ROOT"
 [[ -f "$UX0_ROOT/BattleShip.o2r" ]] || fail "torch o2r did not produce BattleShip.o2r"
+O2R_OUT="BattleShip.o2r"
+if [[ "$SSB64_VERSION" == "jp" ]]; then
+	mv -f "$UX0_ROOT/BattleShip.o2r" "$UX0_ROOT/BattleShip-JP.o2r"
+	O2R_OUT="BattleShip-JP.o2r"
+fi
 
 # ── 3. Extract CSS stage-icon assets ──────────────────────────────────────
 step "Extracting CSS stage-icon assets (final_destination/metal_cavern/battlefield)"
-"$PYTHON3" tools/derive_stage_assets.py "$ROM" "$UX0_ROOT/assets/css_icons"
+CSS_ROM="$ROM"
+if [[ "$SSB64_VERSION" == "jp" ]]; then
+	CSS_ROM="${SSB64_CSS_ROM:-}"
+fi
+mkdir -p "$UX0_ROOT/assets/css_icons"
+if [[ -n "$CSS_ROM" ]]; then
+	"$PYTHON3" tools/derive_stage_assets.py "$CSS_ROM" "$UX0_ROOT/assets/css_icons"
+else
+	echo "extract-vita-data: JP build - skipping CSS stage icons (set SSB64_CSS_ROM to a US ROM to generate them)"
+fi
 
 # ── 4. Package for transfer ───────────────────────────────────────────────
 step "Packaging"
@@ -118,7 +158,7 @@ rm -f "$ZIP_OUT"
 
 echo
 step "done"
-ls -lh "$UX0_ROOT/BattleShip.o2r"
+ls -lh "$UX0_ROOT/$O2R_OUT"
 png_count=$(find "$UX0_ROOT/assets/css_icons" -name '*.png' | wc -l | tr -d ' ')
 echo "$png_count CSS icon PNG(s) in $UX0_ROOT/assets/css_icons"
 echo
@@ -127,5 +167,5 @@ echo "Zip:         $ZIP_OUT"
 echo
 echo "Copy onto the Vita (already laid out as ux0:data/battleship/...) — e.g. over"
 echo "vitacompanion FTP, from this machine with the Vita's current IP:"
-echo "  curl -T \"$UX0_ROOT/BattleShip.o2r\" ftp://\$VITA_IP:1337/ux0:/data/battleship/BattleShip.o2r"
+echo "  curl -T \"$UX0_ROOT/$O2R_OUT\" ftp://\$VITA_IP:1337/ux0:/data/battleship/$O2R_OUT"
 echo "  (repeat per file under assets/css_icons/, or unzip \"$ZIP_OUT\" onto the memory card)"
